@@ -35,6 +35,7 @@ public:
     void get_loaded_chunks_in_area(std::vector<ChunkKey>* out_chunks, const aabb3d& bounds);
     void get_chunks_in_area(std::vector<ChunkKey>* out_chunks, const aabb3d& bounds);
     bool display_chunks = false;
+    bool display_chunks_diff = false;
 
     void debug_ui()
     {

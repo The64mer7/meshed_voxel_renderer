@@ -367,11 +367,15 @@ void World::render(const glm::vec3& world_origin, const FirstPersonCamera& camer
             }
         }
 
-        for (int i = 0; i < m_debug_context.aabbs.size(); i++)
+        if (display_chunks_diff)
         {
-            ChunkKey key = m_debug_context.aabbs[i];
-            packed_aabb64 packed_aabb = make_aabb_64({0, 0, 0}, {63, 63, 63});
-            draw_aabb(key, packed_aabb, m_data, m_sp);
+
+            for (int i = 0; i < m_debug_context.aabbs.size(); i++)
+            {
+                ChunkKey key = m_debug_context.aabbs[i];
+                packed_aabb64 packed_aabb = make_aabb_64({0, 0, 0}, {63, 63, 63});
+                draw_aabb(key, packed_aabb, m_data, m_sp);
+            }
         }
         m_sp.unbind();
     }

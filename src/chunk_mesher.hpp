@@ -152,7 +152,7 @@ struct VoxelData
         uint32_t hash = (x * 73856093u) ^ (y * 19349663u) ^ (z * 83492791u);
         uint32_t variation = hash % 5u;
 
-        float t = (voxel_origin.y - 30.0f) * 0.003f;
+        float t = (voxel_origin.y - 60.0f) * 0.003f;
         if (t > 1.0f)
             t = 1.0f;
         else if (t < 0.0f)
@@ -162,13 +162,15 @@ struct VoxelData
 
         float var_f = (variation > 3 ? 1.0f : 0.0f);
 
-        float r_f = 3.0f + t * 5.0f + var_f * 0.5f;
-        float g_f = 11.0f - t * 4.0f + var_f;
-        float b_f = 5.0f + t * 2.0f + var_f;
+        glm::vec3 ground_color(21, 105, 4);
+        glm::vec3 mountain_color(84, 78, 64);
 
-        uint16_t r = uint16_t(r_f > 15.0f ? 15.0f : r_f);
-        uint16_t g = uint16_t(g_f > 15.0f ? 15.0f : g_f);
-        uint16_t b = uint16_t(b_f > 15.0f ? 15.0f : b_f);
+        glm::vec3 final_color = glm::mix(ground_color, mountain_color, t);
+        final_color = (final_color + float(variation)) / 16.f;
+
+        uint16_t r = uint16_t(final_color.r > 15.0f ? 15.0f : final_color.r);
+        uint16_t g = uint16_t(final_color.g > 15.0f ? 15.0f : final_color.g);
+        uint16_t b = uint16_t(final_color.b > 15.0f ? 15.0f : final_color.b);
         constexpr uint16_t a = 15;
 
         return r | (g << 4) | (b << 8) | (a << 12);
@@ -176,7 +178,7 @@ struct VoxelData
 
     uint16_t get_structure_material(WorldEdits* edits, WorldInstance* instances,
                                     uint32_t num_instances, glm::vec3 voxel_origin,
-                                    float voxel_size)
+                                    float voxel_size, bool* out_is_destructive = nullptr)
     {
         for (int i = num_instances - 1; i >= 0; i--)
         {
@@ -186,9 +188,12 @@ struct VoxelData
             glm::vec3 local_voxel_origin = voxel_origin - instance.position;
 
             uint16_t material = structure->get_voxel(local_voxel_origin, voxel_size);
-            //*out_destructive = structure->is_destructive();
             if (material)
+            {
+                if (out_is_destructive)
+                    *out_is_destructive = structure->is_destructive();
                 return material;
+            }
         }
 
         return 0;
@@ -363,13 +368,22 @@ struct VoxelData
                     glm::vec3 voxel_origin = glm::vec3(x - 1, y - 1, z - 1) * voxel_size +
                                              chunk_origin;
 
+                    bool is_destructive = false;
                     uint16_t structure_material = get_structure_material(
-                        edits, instances, num_instances, voxel_origin, voxel_size);
+                        edits, instances, num_instances, voxel_origin, voxel_size, &is_destructive);
 
                     if (structure_material != 0)
                     {
-                        material_map[z][y][x] = structure_material;
-                        solid_mask[z][y] |= (1ull << x);
+                        if (is_destructive)
+                        {
+                            material_map[z][y][x] = 0;
+                            solid_mask[z][y] &= ~(1ull << x);
+                        }
+                        else
+                        {
+                            material_map[z][y][x] = structure_material;
+                            solid_mask[z][y] |= (1ull << x);
+                        }
                     }
                 }
             }

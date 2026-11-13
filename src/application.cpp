@@ -198,7 +198,9 @@ int Application::frame_update()
 int Application::frame_render()
 {
     glClearColor(0.7f, 0.7f, 0.9f, 1.f);
+    Timer::get().begin_gpu("render");
     world.render({0.f, 0.f, 0.f}, camera, camera_chunk_coord, camera_chunk_size);
+    Timer::get().end_gpu("render");
 
     return 0;
 }
@@ -248,6 +250,17 @@ int Application::frame_render_ui()
             ImGui::Checkbox("display_metrics", &display_metrics);
             if (display_metrics)
             {
+
+                {
+                    for (uint32_t i = 0; i < engine.profiling_names.size(); i++)
+                    {
+                        ImGui::SetCursorPosX(engine.profiling_depths[i] *
+                                             ImGui::CalcTextSize(" ").x * 4.f);
+                        ImGui::Text("%s: %fms", engine.profiling_names[i].c_str(),
+                                    double(engine.profiling_times[i]) / 1000000.0);
+                    }
+                }
+
                 glm::vec3 cam_rel = camera.GetPosition();
                 glm::vec3 cam_world = cam_rel + glm::vec3(camera_chunk_coord) * camera_chunk_size;
                 ImGui::Text("dt: %fms", 1000 * engine.delta_time);
