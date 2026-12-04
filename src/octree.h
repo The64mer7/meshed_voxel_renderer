@@ -56,7 +56,6 @@ struct ChunkDelta
 class OctreeClipmap
 {
 public:
-    using LeavesSet = std::unordered_set<ChunkKeyRaw>;
     using LeavesVector = std::vector<ChunkKey>;
     using DeltasVector = std::vector<ChunkDelta>;
 

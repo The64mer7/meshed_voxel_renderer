@@ -1,4 +1,5 @@
 #pragma once
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <glm/glm.hpp>
@@ -7,12 +8,18 @@
 #include <stack>
 #include <vector>
 
+#include "tiny_obj_loader.h"
+
 #include "aabb.hpp"
 #include "sparse_set.hpp"
 #include "tree_node.h"
 #include "vox_loader.h"
 #include "vox_parser.h"
 #include "world_data.hpp"
+
+#include "amebvh.hpp"
+
+#include <stb_image.h>
 
 class OctreeStructure
 {
@@ -328,6 +335,491 @@ public:
         *min = pos - s;
         *max = pos + s;
     }
+};
+
+struct Texture2D
+{
+    std::vector<stbi_uc> data;
+    int width = 0;
+    int height = 0;
+    int src_channels = 0;
+
+    bool is_valid() { return width != 0 && height != 0; }
+
+    bool load(const std::string& filepath)
+    {
+        stbi_uc* pixels = stbi_load(filepath.c_str(), &width, &height, &src_channels,
+                                    STBI_rgb_alpha);
+
+        if (!pixels)
+        {
+            std::fprintf(stderr, "Failed to load image %s: %s\n", filepath.c_str(),
+                         stbi_failure_reason());
+            return false;
+        }
+        size_t pixels_end = size_t(width) * height * 4;
+        data.assign(pixels, pixels + pixels_end);
+        stbi_image_free(pixels);
+        return true;
+    }
+
+    stbi_uc* sample_texture_nearest2f(const glm::vec2& uv)
+    {
+        glm::ivec2 coords = glm::ivec2(glm::fract(uv) * glm::vec2(width, height)); // REPEAT
+        const size_t pixel_index = size_t(coords.x) + size_t(coords.y) * size_t(width);
+        return data.data() + pixel_index * 4;
+    }
+
+    glm::ivec2 texture_coords_2f_2i(const glm::vec2& uv)
+    {
+        return glm::ivec2(glm::fract(uv) * glm::vec2(width, height));
+    }
+
+    stbi_uc* sample_texture_nearest2i(const glm::ivec2& coords)
+    {
+        const size_t pixel_index = size_t(coords.x) + size_t(coords.y) * size_t(width);
+        return data.data() + pixel_index * 4;
+    }
+};
+
+struct BVHIntersectAABBInfo
+{
+    glm::vec3 normal;
+    uint32_t triangle_idx;
+};
+
+inline bool aabb_aabb_volume_intersection(const glm::vec3& a_min, const glm::vec3& a_max,
+                                          const glm::vec3& b_min, const glm::vec3& b_max)
+{
+    return (a_min.x <= b_max.x && a_max.x >= b_min.x) &&
+           (a_min.y <= b_max.y && a_max.y >= b_min.y) && (a_min.z <= b_max.z && a_max.z >= b_min.z);
+}
+
+inline bool triangle_aabb_intersection(const glm::vec3& p0, const glm::vec3& p1,
+                                       const glm::vec3& p2, const glm::vec3& box_min,
+                                       const glm::vec3& box_max)
+{
+    glm::vec3 center = (box_min + box_max) * 0.5f;
+    glm::vec3 extents = (box_max - box_min) * 0.5f;
+
+    glm::vec3 v0 = p0 - center;
+    glm::vec3 v1 = p1 - center;
+    glm::vec3 v2 = p2 - center;
+
+    glm::vec3 e0 = v1 - v0;
+    glm::vec3 e1 = v2 - v1;
+    glm::vec3 e2 = v0 - v2;
+
+    if (std::min({v0.x, v1.x, v2.x}) > extents.x || std::max({v0.x, v1.x, v2.x}) < -extents.x)
+        return false;
+    if (std::min({v0.y, v1.y, v2.y}) > extents.y || std::max({v0.y, v1.y, v2.y}) < -extents.y)
+        return false;
+    if (std::min({v0.z, v1.z, v2.z}) > extents.z || std::max({v0.z, v1.z, v2.z}) < -extents.z)
+        return false;
+
+    // Category 2: Triangle Face Normal
+    glm::vec3 tri_normal = glm::cross(e0, e1);
+    float plane_dist = std::abs(glm::dot(tri_normal, v0));
+    float box_projected_radius = extents.x * std::abs(tri_normal.x) +
+                                 extents.y * std::abs(tri_normal.y) +
+                                 extents.z * std::abs(tri_normal.z);
+    if (plane_dist > box_projected_radius)
+        return false;
+
+    auto separated_on_axis = [&](const glm::vec3& axis) -> bool
+    {
+        const float p0_projection = glm::dot(v0, axis);
+        const float p1_projection = glm::dot(v1, axis);
+        const float p2_projection = glm::dot(v2, axis);
+        const float radius = glm::dot(extents, glm::abs(axis));
+        return std::min({p0_projection, p1_projection, p2_projection}) > radius ||
+               std::max({p0_projection, p1_projection, p2_projection}) < -radius;
+    };
+
+    const glm::vec3 edges[] = {e0, e1, e2};
+    const glm::vec3 box_axes[] = {
+        glm::vec3(1.f, 0.f, 0.f),
+        glm::vec3(0.f, 1.f, 0.f),
+        glm::vec3(0.f, 0.f, 1.f),
+    };
+    for (const glm::vec3& edge : edges)
+        for (const glm::vec3& box_axis : box_axes)
+            if (separated_on_axis(glm::cross(edge, box_axis)))
+                return false;
+
+    return true;
+}
+
+inline bool bvh_aabb_intersect(BVHIntersectAABBInfo* info, ame_bvh& bvh, uint32_t idx,
+                               const glm::vec3& min, const glm::vec3& max)
+{
+    auto& aabb = bvh.nodes[idx].aabb;
+    if (!aabb_aabb_volume_intersection(glm::make_vec3(aabb.min.raw), glm::make_vec3(aabb.max.raw),
+                                       min, max))
+        return false;
+
+    auto& node = bvh.nodes[idx];
+    if (ame_is_leaf(&node))
+    {
+        for (uint32_t i = ame_bvh_leaf_begin(&node); i < ame_bvh_leaf_end(&node); i++)
+        {
+            uint32_t triangle_idx = bvh.sorted_triangles[i];
+            uint32_t i0 = bvh.mesh->indices[triangle_idx * 3 + 0];
+            uint32_t i1 = bvh.mesh->indices[triangle_idx * 3 + 1];
+            uint32_t i2 = bvh.mesh->indices[triangle_idx * 3 + 2];
+
+            glm::vec3 p0 = glm::make_vec3(&bvh.mesh->vertices[i0 * bvh.mesh->vertex_stride]);
+            glm::vec3 p1 = glm::make_vec3(&bvh.mesh->vertices[i1 * bvh.mesh->vertex_stride]);
+            glm::vec3 p2 = glm::make_vec3(&bvh.mesh->vertices[i2 * bvh.mesh->vertex_stride]);
+
+            if (triangle_aabb_intersection(p0, p1, p2, min, max))
+            {
+                if (info)
+                {
+                    info->normal = glm::normalize(glm::cross(p1 - p2, p1 - p0));
+                    info->triangle_idx = triangle_idx;
+                }
+                return true;
+            }
+        }
+    }
+    else
+    {
+        if (bvh_aabb_intersect(info, bvh, bvh.nodes[idx].node.left, min, max))
+            return true;
+
+        if (bvh_aabb_intersect(info, bvh, bvh.nodes[idx].node.right, min, max))
+            return true;
+    }
+    return false;
+}
+
+inline glm::vec3 get_barycentric(const glm::vec3& p, const glm::vec3& a, const glm::vec3& b,
+                                 const glm::vec3& c)
+{
+    glm::vec3 v0 = b - a;
+    glm::vec3 v1 = c - a;
+    glm::vec3 v2 = p - a;
+
+    float d00 = glm::dot(v0, v0);
+    float d01 = glm::dot(v0, v1);
+    float d11 = glm::dot(v1, v1);
+    float d20 = glm::dot(v2, v0);
+    float d21 = glm::dot(v2, v1);
+
+    float denom = d00 * d11 - d01 * d01;
+
+    const float EPSILON = 1e-8f;
+    if (std::abs(denom) < EPSILON)
+    {
+        return glm::vec3(0.0f);
+    }
+
+    float inv_denom = 1.0f / denom;
+    float wb = (d11 * d20 - d01 * d21) * inv_denom;
+    float wc = (d00 * d21 - d01 * d20) * inv_denom;
+    float wa = 1.0f - wb - wc;
+
+    return glm::vec3(wa, wb, wc);
+}
+
+class MeshStructure : public OctreeStructure
+{
+public:
+    SparseSet<glm::ivec3, ChunkArray> model_data;
+
+    uint16_t get_voxel(const glm::vec3& p, float size) override
+    {
+        if (m_model_voxel_size.x <= 0.f || m_model_voxel_size.y <= 0.f ||
+            m_model_voxel_size.z <= 0.f)
+            return 0;
+
+        glm::vec3 relative_pos = p - m_model_bounds_min;
+        if (relative_pos.x < 0.f || relative_pos.y < 0.f || relative_pos.z < 0.f)
+            return 0;
+
+        glm::ivec3 voxel_coord = glm::floor(relative_pos / m_model_voxel_size);
+        if (voxel_coord.x >= m_model_voxel_count.x || voxel_coord.y >= m_model_voxel_count.y ||
+            voxel_coord.z >= m_model_voxel_count.z)
+        {
+            return 0;
+        }
+
+        glm::ivec3 chunk_coord = glm::floor(glm::vec3(voxel_coord) /
+                                            static_cast<float>(CHUNK_SIZE));
+        glm::ivec3 local_pos = voxel_coord - chunk_coord * CHUNK_SIZE;
+
+        const ChunkArray* chunk = model_data.get(chunk_coord);
+        if (!chunk)
+            return 0;
+
+        if (local_pos.x < 0 || local_pos.x >= CHUNK_SIZE || local_pos.y < 0 ||
+            local_pos.y >= CHUNK_SIZE || local_pos.z < 0 || local_pos.z >= CHUNK_SIZE)
+        {
+            return 0;
+        }
+
+        return chunk->data[local_pos.z][local_pos.y][local_pos.x];
+    }
+
+    uint16_t calculate_voxel(const glm::vec3& p, float s)
+    {
+        if (!m_loaded)
+            return 0;
+
+        BVHIntersectAABBInfo info;
+        const bool intersects = bvh_aabb_intersect(&info, m_bvh, 0, p - s * 0.5f, p + s * 0.5f);
+        if (intersects)
+        {
+            uint32_t i0 = info.triangle_idx * 3 + 0;
+            uint32_t i1 = info.triangle_idx * 3 + 1;
+            uint32_t i2 = info.triangle_idx * 3 + 2;
+
+            uint32_t vi0 = indices[i0];
+            uint32_t vi1 = indices[i1];
+            uint32_t vi2 = indices[i2];
+
+            int ni0 = normal_indices[i0];
+            int ni1 = normal_indices[i1];
+            int ni2 = normal_indices[i2];
+
+            int ti0 = uv_indices[i0];
+            int ti1 = uv_indices[i1];
+            int ti2 = uv_indices[i2];
+
+            glm::vec3 v0 = glm::make_vec3(&mesh.vertices[vi0 * mesh.vertex_stride]);
+            glm::vec3 v1 = glm::make_vec3(&mesh.vertices[vi1 * mesh.vertex_stride]);
+            glm::vec3 v2 = glm::make_vec3(&mesh.vertices[vi2 * mesh.vertex_stride]);
+
+            glm::vec3 bary = get_barycentric(p + s * 0.5f, v0, v1, v2);
+
+            glm::vec2 uv0 = glm::make_vec2(&vertices_uv[ti0 * 2]);
+            glm::vec2 uv1 = glm::make_vec2(&vertices_uv[ti1 * 2]);
+            glm::vec2 uv2 = glm::make_vec2(&vertices_uv[ti2 * 2]);
+
+            int mat = triangle_material_ids[info.triangle_idx];
+            uint32_t color_rgba4 = 0xfffu;
+            if (mat != -1 && mat < material_to_texture.size())
+            {
+                Texture2D& texture = material_to_texture[mat];
+                if (texture.is_valid())
+                {
+                    glm::vec2 uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+
+                    stbi_uc* color_rgba8 = texture.sample_texture_nearest2f(uv);
+
+                    color_rgba4 = 0;
+                    color_rgba4 |= (color_rgba8[0] / 16u) << 0u;
+                    color_rgba4 |= (color_rgba8[1] / 16u) << 4u;
+                    color_rgba4 |= (color_rgba8[2] / 16u) << 8u;
+                }
+            }
+
+            uint32_t material_hash = (mat * 1151 + 165591) & 0xfffu;
+            return color_rgba4;
+        }
+        return 0;
+    }
+
+    void get_bounds(glm::vec3* min, glm::vec3* max) override
+    {
+        min->x = m_bvh.nodes[0].aabb.min.x;
+        min->y = m_bvh.nodes[0].aabb.min.y;
+        min->z = m_bvh.nodes[0].aabb.min.z;
+
+        max->x = m_bvh.nodes[0].aabb.max.x;
+        max->y = m_bvh.nodes[0].aabb.max.y;
+        max->z = m_bvh.nodes[0].aabb.max.z;
+    }
+
+    void load(const std::string& filepath, const glm::mat4& model, int voxels_per_axis = 128)
+    {
+        if (m_loaded)
+            destroy();
+
+        this->voxels_per_axis = voxels_per_axis;
+
+        tinyobj::ObjReader reader;
+        tinyobj::ObjReaderConfig config;
+        config.triangulate = true;
+
+        if (!reader.ParseFromFile(filepath, config))
+        {
+            std::printf("error loading mesh %s\n", filepath.c_str());
+            std::exit(1);
+        }
+
+        m_loaded = true;
+        const auto& attrib = reader.GetAttrib();
+        const auto& shapes = reader.GetShapes();
+        const auto& materials = reader.GetMaterials();
+
+        std::printf("========================================\n");
+        std::printf("Scene Loaded: %s\n", filepath.c_str());
+        std::printf("----------------------------------------\n");
+        std::printf("  Vertices:   %zu\n", attrib.vertices.size() / 3);
+        std::printf("  Normals:    %zu\n", attrib.normals.size() / 3);
+        std::printf("  Texcoords:  %zu\n", attrib.texcoords.size() / 2);
+        std::printf("  Shapes:     %zu\n", shapes.size());
+        std::printf("  Materials:  %zu\n", materials.size());
+        std::printf("========================================\n");
+
+        if (!materials.empty())
+        {
+            std::printf("--- Materials List ---\n");
+            for (size_t i = 0; i < materials.size(); ++i)
+            {
+                const auto& mat = materials[i];
+                std::printf("  [%zu] Name: %s\n", i, mat.name.c_str());
+                Texture2D texture;
+                if (!mat.diffuse_texname.empty())
+                {
+                    const auto texture_path = std::filesystem::path(filepath).parent_path() /
+                                              mat.diffuse_texname;
+                    texture.load(texture_path.string());
+
+                    std::printf("       Diffuse Texture: %s\n", mat.diffuse_texname.c_str());
+                }
+                material_to_texture.push_back(texture);
+            }
+            std::printf("----------------------\n");
+        }
+        // ---------------------------------------------------------
+        vertices_xyz = attrib.vertices;
+        for (size_t i = 0; i + 2 < vertices_xyz.size(); i += 3)
+        {
+            glm::vec3 vertex = glm::make_vec3(&vertices_xyz[i]);
+            glm::vec4 homogeneous_vertex = glm::vec4(vertex, 1.f);
+
+            glm::vec4 transformed = model * homogeneous_vertex;
+
+            transformed /= transformed.w;
+            memcpy(&vertices_xyz[i], glm::value_ptr(transformed), sizeof(glm::vec3));
+        }
+
+        vertices_uv = attrib.texcoords;
+        for (int i = 0; i + 1 < vertices_uv.size(); i += 2)
+        {
+            vertices_uv[i + 1] = 1 - vertices_uv[i + 1];
+        }
+        vertices_norm = attrib.normals;
+        size_t num_indices = 0;
+        for (const auto& shape : shapes)
+        {
+            num_indices += shape.mesh.indices.size();
+        }
+        indices.reserve(num_indices);
+        normal_indices.reserve(num_indices);
+        uv_indices.reserve(num_indices);
+
+        for (const auto& shape : shapes)
+        {
+            for (const auto& index : shape.mesh.indices)
+            {
+                indices.push_back(index.vertex_index);
+                normal_indices.push_back(index.normal_index);
+                uv_indices.push_back(index.texcoord_index);
+            }
+        }
+
+        for (const auto& shape : shapes)
+        {
+            for (auto& mat_id : shape.mesh.material_ids)
+            {
+                triangle_material_ids.push_back(mat_id);
+            }
+        }
+
+        mesh.vertices = vertices_xyz.data();
+        mesh.num_vertices = static_cast<uint32_t>(vertices_xyz.size() / 3);
+        mesh.vertex_stride = 3;
+        mesh.indices = indices.data();
+        mesh.num_indices = static_cast<uint32_t>(indices.size());
+
+        if (!ame_create_bvh(&m_bvh, &mesh, 8))
+        {
+            std::fprintf(stderr, "Error creating BVH for mesh %s\n", filepath.c_str());
+            std::exit(1);
+        }
+
+        populate_model_data();
+    }
+
+    void destroy()
+    {
+        ame_destroy_bvh(&m_bvh);
+        m_bvh = {};
+        mesh = {};
+        vertices_xyz.clear();
+        indices.clear();
+        model_data = {};
+        m_model_bounds_min = glm::vec3(0.f);
+        m_model_voxel_size = glm::vec3(0.f);
+        m_model_voxel_count = glm::ivec3(0);
+        m_loaded = false;
+    }
+
+    ame_bvh m_bvh{};
+    ame_mesh mesh{};
+
+    int voxels_per_axis = 0;
+    std::vector<float> vertices_xyz;
+    std::vector<float> vertices_norm;
+    std::vector<float> vertices_uv;
+
+    std::vector<uint32_t> indices;
+    std::vector<int> normal_indices;
+    std::vector<int> uv_indices;
+    std::vector<int> triangle_material_ids;
+
+    std::vector<Texture2D> material_to_texture;
+
+private:
+    glm::vec3 m_model_bounds_min = glm::vec3(0.f);
+    glm::vec3 m_model_voxel_size = glm::vec3(0.f);
+    glm::ivec3 m_model_voxel_count = glm::ivec3(0);
+
+    void populate_model_data()
+    {
+        if (m_bvh.num_nodes == 0)
+            return;
+
+        ame_bvh_aabb aabb_bounds = m_bvh.nodes[0].aabb;
+        ame_vec3 aabb_bounds_size = ame_bvh_aabb_size(&aabb_bounds);
+        glm::vec3 aabb_size = glm::make_vec3(aabb_bounds_size.raw);
+
+        float max_size = std::max({aabb_size.x, aabb_size.y, aabb_size.z});
+        if (max_size <= 0.f || voxels_per_axis <= 0)
+            return;
+
+        model_data = {};
+        m_model_bounds_min = glm::make_vec3(aabb_bounds.min.raw);
+        float voxel_size = max_size / static_cast<float>(voxels_per_axis);
+        m_model_voxel_size = glm::vec3(voxel_size);
+        m_model_voxel_count = glm::ceil(glm::vec3(voxels_per_axis) * aabb_size / max_size);
+        for (int z = 0; z < m_model_voxel_count.z; z++)
+        {
+
+            for (int y = 0; y < m_model_voxel_count.y; y++)
+                for (int x = 0; x < m_model_voxel_count.x; x++)
+                {
+                    glm::ivec3 voxel_coord = {x, y, z};
+                    glm::vec3 voxel_origin = m_model_bounds_min +
+                                             glm::vec3(voxel_coord) * voxel_size;
+                    uint16_t voxel_color = calculate_voxel(voxel_origin, voxel_size);
+                    if (voxel_color == 0)
+                        continue;
+
+                    glm::ivec3 chunk_coord = glm::floor(glm::vec3(voxel_coord) /
+                                                        static_cast<float>(CHUNK_SIZE));
+                    glm::ivec3 local_pos = voxel_coord - chunk_coord * CHUNK_SIZE;
+                    ChunkArray* chunk = model_data.get_or_emplace(chunk_coord);
+                    chunk->data[local_pos.z][local_pos.y][local_pos.x] = voxel_color;
+                }
+            printf("generated %f%\n", float(z + 1) / float(m_model_voxel_count.z));
+        }
+    }
+    bool m_loaded = false;
 };
 
 using structure_id = uint64_t;

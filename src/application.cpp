@@ -173,6 +173,19 @@ void Application::handle_input()
                 structure_handle = world.create_structure(structure);
                 world.place_structure(structure_handle, camera_world_pos() + ray_world * distance);
             }
+            if (selected_structure == Structure_MESH)
+            {
+                static structure_id structure_handle = UINT64_MAX;
+                if (structure_handle == UINT64_MAX)
+                {
+                    MeshStructure* structure = new MeshStructure();
+                    glm::mat4 transform = glm::scale(glm::mat4(1.f), glm::vec3(16.f));
+
+                    structure->load("resources/sponza/sponza.obj", transform, 256);
+                    structure_handle = world.create_structure(structure);
+                }
+                world.place_structure(structure_handle, camera_world_pos() + ray_world * distance);
+            }
         }
     }
 

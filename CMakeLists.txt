@@ -116,6 +116,9 @@ target_include_directories(${PROJECT_NAME_VAR} PRIVATE
     dependencies/glfw/include
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
+    src/terrain_generator
+    src/voxels
+    src/graphics
 )
 
 target_link_libraries(${PROJECT_NAME_VAR} PRIVATE 

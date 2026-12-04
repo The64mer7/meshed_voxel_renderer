@@ -17,15 +17,15 @@ public:
     Engine engine;
     ThreadPool thread_pool;
     InputState input;
-    
+
     World world;
     OctreeClipmapGenerateSettings clipmap_settings;
 
     Entity player;
     FirstPersonCameraSettings camera_settings;
     FirstPersonCamera camera;
-    
-    glm::ivec3 camera_chunk_coord = { 220,600,300 };
+
+    glm::ivec3 camera_chunk_coord = {220, 600, 300};
     float camera_chunk_size = 8.f;
     float camera_speed = 512.f;
 
@@ -40,16 +40,18 @@ public:
         bool chunk_aabb = false;
         bool ui = true;
     } display_settings;
-    
+
     enum Structure : int
     {
         Structure_VOX,
         Structure_SPHERE,
         Structure_SPHERE_REMOVE,
+        Structure_MESH,
         Structure_NONE
     };
 
     int selected_structure = Structure_SPHERE;
+
 private:
     glm::vec3 camera_world_pos() const;
     void handle_input();
